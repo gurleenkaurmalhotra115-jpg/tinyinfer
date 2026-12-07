@@ -265,33 +265,35 @@ tinyinfer/
 
 ## Quickstart & Execution Commands
 
-### 0. Download GPT-2 Weights
+### 0. Install Package & Download GPT-2 Weights
 ```bash
+pip install -e .
 python download_weights.py
 ```
 
-### 1. Run All Automated Test Suites (22 Tests)
-Run comprehensive verification across all 5 stages:
+### 1. Run All Automated Test Suites (27 Tests)
+Run comprehensive verification across all stages:
 ```bash
-# Run all 22 tests
-pytest tinyinfer/tests/ -v
+# Run all 27 tests
+pytest tests/ -v
 
 # Or run stage-specific tests:
-pytest tinyinfer/tests/test_stage1_forward.py -v
-pytest tinyinfer/tests/test_stage2_kv.py -v
-pytest tinyinfer/tests/test_stage3_quantize.py -v
-pytest tinyinfer/tests/test_stage4_speculative.py -v
-pytest tinyinfer/tests/test_cli.py -v
+pytest tests/test_stage1_forward.py -v
+pytest tests/test_stage2_kv.py -v
+pytest tests/test_stage3_quantize.py -v
+pytest tests/test_stage4_speculative.py -v
+pytest tests/test_cli.py -v
+pytest tests/test_upgrades.py -v
 ```
 
 ### 2. Run Benchmarks
 Generate benchmark tables and plots:
 ```bash
 # Benchmark KV-Cache throughput (generates results_kv_cache.csv and results_kv_cache.png)
-python tinyinfer/bench_kv_cache.py --tokens 16 32 64
+python bench_kv_cache.py --tokens 16 32 64
 
 # Benchmark INT8 Quantization (generates results_quantize.csv)
-python tinyinfer/bench_quantize.py --eval-tokens 16
+python bench_quantize.py --eval-tokens 16
 
 # Benchmark Speculative Decoding (INT8 draft -> FP32 target)
 python bench_speculative.py --tokens 20 --gamma 4
