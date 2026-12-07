@@ -8,6 +8,8 @@
 
 `tinyinfer` is a modular, high-performance Transformer inference runtime implemented completely from first principles in pure **NumPy**. It executes autoregressive inference for generative language models (GPT-2 architecture) on CPU with **zero deep learning frameworks (no PyTorch, no TensorFlow, no HuggingFace)** in the inference path.
 
+> 🎤 **[Read the Viva & Technical Interview Defense Guide (VIVA_GUIDE.md)](VIVA_GUIDE.md)**
+
 ```text
 $ python -m tinyinfer --bench --max-tokens 10 --prompt "Artificial intelligence is"
 ========================================================================================
