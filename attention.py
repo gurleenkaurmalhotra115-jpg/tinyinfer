@@ -4,6 +4,7 @@ Detailed comments document the exact tensor transformations and shapes at every 
 """
 
 from __future__ import annotations
+import math
 import numpy as np
 from tinyinfer.kv_cache import KVCache
 from tinyinfer.tensor_ops import linear, softmax
@@ -79,7 +80,8 @@ def causal_self_attention(
 
     # Step 5: Scaled Dot-Product Attention Scores
     # q: (B, nh, T_new, hs) @ k.T: (B, nh, hs, T_total) -> (B, nh, T_new, T_total)
-    scaling = 1.0 / np.sqrt(head_dim)
+    # Use np.float32 scaling so float32 activations never upcast to float64
+    scaling = np.float32(1.0 / math.sqrt(head_dim))
     scores = np.matmul(q, k.transpose(0, 1, 3, 2)) * scaling
 
     # Step 6: Causal Masking (prevent attending to future positions)
@@ -93,7 +95,7 @@ def causal_self_attention(
         q_pos = past_len + np.arange(T_new)[:, None]  # shape: (T_new, 1)
         k_pos = np.arange(T_total)[None, :]           # shape: (1, T_total)
         causal_mask = k_pos <= q_pos                  # shape: (T_new, T_total)
-        scores = np.where(causal_mask, scores, -1e4)
+        scores = np.where(causal_mask, scores, np.float32(-1e4))
 
     # Step 7: Softmax over the last dimension (across all available keys)
     # attn_weights: (B, nh, T_new, T_total)

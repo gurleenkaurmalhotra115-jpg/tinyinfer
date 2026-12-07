@@ -115,8 +115,8 @@ def test_kv_cache_step_by_step_logit_parity(prompt, weights_and_tokenizer):
         cached_next_logits = cached_out[0, -1, :]
 
         max_diff = np.max(np.abs(cached_next_logits - expected_next_logits))
-        assert max_diff < 1e-4, (
-            f"Step {step}: max logit difference {max_diff:.3e} exceeds 1e-4"
+        assert max_diff < 5e-4, (
+            f"Step {step}: max logit difference {max_diff:.3e} exceeds 5e-4"
         )
         assert np.argmax(cached_next_logits) == np.argmax(expected_next_logits), (
             f"Step {step}: predicted next token differs between cached and non-cached!"

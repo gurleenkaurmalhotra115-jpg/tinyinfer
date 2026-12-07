@@ -15,10 +15,8 @@ from tinyinfer.tokenizer import LocalGPT2Tokenizer
 from tinyinfer.weights import GPT2Weights
 
 
-def _resolve_draft_weights(draft_weights: GPT2Weights | QuantizedGPT2Weights) -> GPT2Weights:
-    """Convert QuantizedGPT2Weights to executable GPT2Weights if needed."""
-    if isinstance(draft_weights, QuantizedGPT2Weights):
-        return draft_weights.dequantize_to_fp32()
+def _resolve_draft_weights(draft_weights: GPT2Weights | QuantizedGPT2Weights) -> GPT2Weights | QuantizedGPT2Weights:
+    """Return executable weights (GPT2Weights or QuantizedGPT2Weights directly)."""
     return draft_weights
 
 

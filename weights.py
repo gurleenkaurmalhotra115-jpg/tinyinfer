@@ -61,6 +61,12 @@ class GPT2Weights:
         else:
             self.lm_head_w = self.wte  # weight tying
 
+        # Pre-transpose lm_head once as a C-contiguous float32 array for fast BLAS matmul
+        if self.lm_head_w.shape[0] == self.vocab_size:
+            self.lm_head_T = np.ascontiguousarray(self.lm_head_w.T)
+        else:
+            self.lm_head_T = np.ascontiguousarray(self.lm_head_w)
+
 
 def load_gpt2_weights(model_dir: str) -> GPT2Weights:
     """Load GPT-2 weights and configuration from a local safetensors directory.

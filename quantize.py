@@ -181,6 +181,10 @@ class QuantizedGPT2Weights:
         new_weights.ln_f_g = self.ln_f_g
         new_weights.ln_f_b = self.ln_f_b
         new_weights.lm_head_w = self.lm_head_w.dequantize() if isinstance(self.lm_head_w, QuantizedTensor) else self.lm_head_w
+        if new_weights.lm_head_w.shape[0] == new_weights.vocab_size:
+            new_weights.lm_head_T = np.ascontiguousarray(new_weights.lm_head_w.T)
+        else:
+            new_weights.lm_head_T = np.ascontiguousarray(new_weights.lm_head_w)
         new_weights.blocks = reconstructed_blocks
         return new_weights
 

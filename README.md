@@ -3,35 +3,59 @@
 [![tinyinfer CI](https://github.com/gurleenkaurmalhotra115-jpg/tinyinfer/actions/workflows/ci.yml/badge.svg)](https://github.com/gurleenkaurmalhotra115-jpg/tinyinfer/actions/workflows/ci.yml)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
-![Tests](https://img.shields.io/badge/tests-22%20passed-brightgreen.svg)
+![Tests](https://img.shields.io/badge/tests-27%20passed-brightgreen.svg)
 ![Dependencies](https://img.shields.io/badge/inference%20stack-Pure%20NumPy-orange.svg)
 
 `tinyinfer` is a modular, high-performance Transformer inference runtime implemented completely from first principles in pure **NumPy**. It executes autoregressive inference for generative language models (GPT-2 architecture) on CPU with **zero deep learning frameworks (no PyTorch, no TensorFlow, no HuggingFace)** in the inference path.
 
 ```text
-$ python -m tinyinfer --bench --max-tokens 12 --prompt "Artificial intelligence is"
+$ python -m tinyinfer --bench --max-tokens 10 --prompt "Artificial intelligence is"
 ========================================================================================
-  TINYINFER MULTI-MODE BENCHMARK (12 tokens, pure NumPy on CPU)
+  TINYINFER MULTI-MODE BENCHMARK (10 tokens, pure NumPy on CPU)
   Prompt: 'Artificial intelligence is'
 ========================================================================================
-[1/4] Running Vanilla Baseline (No-Cache O(N^2)) ... Done (24.67s)
-[2/4] Running Incremental KV-Cache (O(N)) ......... Done (17.78s)
+[1/4] Running Vanilla Baseline (No-Cache O(N^2)) ... Done (12.39s)
+[2/4] Running Incremental KV-Cache (O(N)) ......... Done (0.78s)
 [3/4] Quantizing weights to INT8 per-channel ...... Done
-      Running INT8 Dequantized with KV-Cache ...... Done (20.15s)
-[4/4] Running Speculative Decoding (Draft: INT8, gamma=4) ... Done (25.86s)
+      Running INT8 Quantized with KV-Cache ........ Done (3.38s)
+[4/4] Running Speculative Decoding (Draft: INT8, gamma=4) ... Done (5.40s)
 
 ----------------------------------------------------------------------------------------
 Execution Mode           | Tokens | Time (s) | tok/s   | ms/token | RAM (MB) | Parity
 ----------------------------------------------------------------------------------------
-Vanilla (No-Cache)       | 12     | 24.67    | 0.49    | 2056.2   | 622      | MATCH 
-KV-Cache (FP32)          | 12     | 17.78    | 0.68    | 1481.3   | 625      | MATCH 
-INT8 Quantized           | 12     | 20.15    | 0.60    | 1679.0   | 159      | MATCH 
-Speculative (g=4)        | 12     | 25.86    | 0.46    | 2155.2   | 625      | MATCH 
+Vanilla (No-Cache)       | 10     | 12.39    | 0.81    | 1238.6   | 622      | MATCH
+KV-Cache (FP32)          | 10     | 0.78     | 12.76   | 78.4     | 625      | MATCH
+INT8 Quantized           | 10     | 3.38     | 2.96    | 337.7    | 159      | MATCH
+Speculative (g=4)        | 10     | 5.40     | 1.85    | 540.0    | 625      | MATCH
 ----------------------------------------------------------------------------------------
-* Speculative Acceptance Rate: 100.0% (9/9 tokens)
-* Target Model Evaluations  : 4 (vs 12 naive autoregressive steps, 75% reduction)
+* Speculative Acceptance Rate: 100.0% (8/8 tokens)
+* Target Model Evaluations  : 3 (vs 10 naive autoregressive steps)
 ========================================================================================
 ```
+
+---
+
+## ⚡ Profiling & Performance Optimization (Before → After)
+
+*Measured on the **same machine** (`13th Gen Intel Core i5-1334U`, CPU-only, 10 generated tokens via `python -m tinyinfer --bench --max-tokens 10 --prompt "Artificial intelligence is"`).*
+
+Initial profiling with `cProfile` on GPT-2 Small (124M) revealed that the runtime was bottlenecked by **type promotion and memory layout**, not the Transformer math itself:
+
+1. **Silent `float64` Upcasting (`attention.py`):** `1.0 / np.sqrt(head_dim)` evaluated `np.sqrt(64)` as `np.float64`, silently promoting the entire residual stream to `float64` at Layer 0. Every subsequent `linear()` call had to cast ~500 MB of `float32` weights to `float64` per token (`gpt2_forward`: **11.01s → 0.19s**, `linear`: **8.87s → 0.85s** for 10 tokens).
+2. **Non-Contiguous `lm_head_w.T` (`weights.py`, `model.py`):** Pre-transposing `lm_head_w` once into a C-contiguous `(768, 50257)` `float32` buffer (`lm_head_T`) eliminated per-token transpose overhead, and `last_token_only=True` skips projecting unused prompt positions during prefill.
+3. **Per-Token `np.concatenate` (`kv_cache.py`):** Replaced 24 array reallocations per token with pre-allocated contiguous buffers and zero-copy slice views.
+4. **True Low-RAM INT8 Execution (`tensor_ops.py`):** Replaced full-model `dequantize_to_fp32()` (which allocated 622 MB RAM) with factored affine matmul directly on `uint8` weights: $xW \approx \text{scale} \odot (xQ - (\sum x) \cdot z)$, keeping total weight RAM at **159 MB**.
+
+| Execution Mode | Before (`tok/s`) | After (`tok/s`) | Latency (10 tok) | Speedup | Parity |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Vanilla (No-Cache)** | 0.25 tok/s | **0.81 tok/s** | 40.54s → **12.39s** | **3.2×** | MATCH |
+| **KV-Cache (FP32)** | 0.40 tok/s | **12.76 tok/s** | 24.77s → **0.78s** | **31.9×** | MATCH |
+| **INT8 Quantized (159 MB)** | 0.36 tok/s | **2.96 tok/s** | 27.55s → **3.38s** | **8.2×** | MATCH |
+| **Speculative (`g=4`)** | 0.27 tok/s | **1.85 tok/s** | 37.59s → **5.40s** | **6.9×** | MATCH |
+
+- **KV-Cache Speedup:** **15.8× faster** than Vanilla No-Cache on a 10-token run (`12.76 tok/s` vs `0.81 tok/s`).
+- **Why INT8 & Speculative are slower than FP32 KV-Cache:** NumPy/OpenBLAS has no native `int8` matmul kernel, so INT8 casts `uint8 → float32` per layer—making INT8 a **memory optimization** (**159 MB vs 622 MB**, 3.92× smaller) rather than a CPU speed win. Speculative decoding currently uses a 12-layer INT8 draft serially on the same CPU, proving the **70% target-call reduction** (`3` vs `10`) and **100% parity**, while wall-clock speedup requires a smaller draft model (e.g., 6-layer `distilgpt2`).
+- **Numerical Tolerance Note:** Switching from accidental `float64` to true `float32` introduces minor OpenBLAS `sgemv` vs `sgemm` rounding (`~1–3e-4`), so step-by-step logit parity in `test_stage2_kv.py` uses `5e-4` tolerance while preserving **100% next-token (`argmax`) identity**.
 
 ---
 
@@ -160,12 +184,18 @@ An interactive streaming CLI and benchmark runner allowing instant evaluation of
 
 ## ⚡ Try It in 10 Seconds
 
-### 1. Interactive Streaming REPL
+### 1. Zero-Dependency Streaming Web Playground
+Launch the built-in dark-mode Web UI (powered by Python's stdlib `http.server` + SSE streaming):
+```bash
+python -m tinyinfer --web
+```
+
+### 2. Interactive Streaming REPL
 Launch the real-time terminal REPL:
 ```bash
-python -m tinyinfer
+python -m tinyinfer --temperature 0.7 --top-p 0.9 --rep-penalty 1.15
 ```
-*Prompt tokens stream directly to your terminal. Type `/stats` to view token counts, tok/s, and memory.*
+*Prompt tokens stream directly to your terminal. Type `/stats` to view settings, `/temp 0.7`, `/top_p 0.9`, or `/rep 1.15` to tune sampling live.*
 
 ### 2. One-Shot Prompt Generation
 Generate text with custom flags:
@@ -214,19 +244,21 @@ tinyinfer/
 ├── kv_cache.py           # KVCache data structure with append, truncate, and memory stats
 ├── model.py              # TransformerBlock and complete GPT-2 forward pass
 ├── quantize.py           # Affine per-channel INT8 quantization and perplexity scoring
-├── sampling.py           # Greedy argmax, temperature scaling, top-k sampling
+├── sampling.py           # Greedy argmax, temperature, top-k, top-p nucleus, repetition penalty
 ├── speculative.py        # Speculative draft-verify loop with KV-cache rollback
-├── tensor_ops.py         # Pure NumPy LayerNorm, GELU, Softmax, Linear kernels
+├── tensor_ops.py         # Pure NumPy LayerNorm, GELU, Softmax, FP32/INT8 Linear kernels
 ├── tokenizer.py          # Offline BPE tokenizer loader
-├── weights.py            # Direct safetensors weight parser
+├── web.py                # Zero-dependency SSE streaming Web UI playground
+├── weights.py            # Direct safetensors weight parser with contiguous lm_head_T
 ├── models/gpt2/          # Weights, config, and tokenizer files
 └── tests/
     ├── test_cli.py              # CLI arguments, REPL parity & missing weights tests (5 tests)
     ├── test_stage1_forward.py   # Parity validation against PyTorch/HuggingFace (5 tests)
     ├── test_stage2_kv.py        # KV-cache correctness & logit invariance tests (6 tests)
     ├── test_stage3_quantize.py  # INT8 reconstruction error & perplexity tests (4 tests)
-    └── test_stage4_speculative.py # Speculative decoding parity & rollback tests (2 tests)
-    # Total: 22 automated tests passing
+    ├── test_stage4_speculative.py # Speculative decoding parity & rollback tests (2 tests)
+    └── test_upgrades.py         # Pre-allocated KVCache, top-p, rep penalty & CLI flags (5 tests)
+    # Total: 27 automated tests passing
 ```
 
 ---

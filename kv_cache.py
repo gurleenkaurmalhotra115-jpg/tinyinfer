@@ -20,17 +20,51 @@ import numpy as np
 class KVCache:
     """Manages Key-Value states across all transformer layers for incremental decoding."""
 
-    def __init__(self, num_layers: int = 12) -> None:
+    def __init__(self, num_layers: int = 12, initial_capacity: int = 128) -> None:
         """Initialize empty cache for the specified number of layers.
 
         Args:
             num_layers: Total number of transformer layers (default 12 for GPT-2 small).
+            initial_capacity: Initial sequence capacity to pre-allocate per layer.
         """
         self.num_layers = num_layers
-        # List of cached Key tensors per layer: each (B, n_head, seq_len, head_dim)
+        self.initial_capacity = initial_capacity
+        # Active zero-copy slice views per layer: each (B, n_head, seq_len, head_dim)
         self.k: list[np.ndarray | None] = [None] * num_layers
-        # List of cached Value tensors per layer: each (B, n_head, seq_len, head_dim)
         self.v: list[np.ndarray | None] = [None] * num_layers
+        # Pre-allocated contiguous backing buffers to avoid per-step np.concatenate copies
+        self._k_buf: list[np.ndarray | None] = [None] * num_layers
+        self._v_buf: list[np.ndarray | None] = [None] * num_layers
+        self._seq_lens: list[int] = [0] * num_layers
+
+    def _ensure_capacity(
+        self,
+        layer_idx: int,
+        needed_len: int,
+        batch_size: int,
+        n_head: int,
+        head_dim: int,
+        dtype: np.dtype,
+    ) -> None:
+        """Allocate or geometrically grow the backing buffer for a layer if needed."""
+        buf_k = self._k_buf[layer_idx]
+        if buf_k is None:
+            cap = max(self.initial_capacity, needed_len)
+            self._k_buf[layer_idx] = np.empty((batch_size, n_head, cap, head_dim), dtype=dtype)
+            self._v_buf[layer_idx] = np.empty((batch_size, n_head, cap, head_dim), dtype=dtype)
+            return
+
+        current_cap = buf_k.shape[2]
+        if needed_len > current_cap:
+            new_cap = max(current_cap * 2, needed_len)
+            new_k = np.empty((batch_size, n_head, new_cap, head_dim), dtype=dtype)
+            new_v = np.empty((batch_size, n_head, new_cap, head_dim), dtype=dtype)
+            old_len = self._seq_lens[layer_idx]
+            if old_len > 0:
+                new_k[:, :, :old_len, :] = buf_k[:, :, :old_len, :]
+                new_v[:, :, :old_len, :] = self._v_buf[layer_idx][:, :, :old_len, :]
+            self._k_buf[layer_idx] = new_k
+            self._v_buf[layer_idx] = new_v
 
     def update(
         self,
@@ -51,17 +85,19 @@ class KVCache:
         """
         assert 0 <= layer_idx < self.num_layers, f"Invalid layer_idx: {layer_idx}"
 
-        if self.k[layer_idx] is None:
-            # Prefill step: initialize cache with the prompt's keys and values
-            self.k[layer_idx] = k_new
-            self.v[layer_idx] = v_new
-        else:
-            # Decoding step: concatenate along sequence dimension (axis 2)
-            # Past shape: (B, nh, past_len, hs)
-            # New shape:  (B, nh, T_new,    hs)
-            # Total:      (B, nh, past_len + T_new, hs)
-            self.k[layer_idx] = np.concatenate([self.k[layer_idx], k_new], axis=2)
-            self.v[layer_idx] = np.concatenate([self.v[layer_idx], v_new], axis=2)
+        B, n_head, t_new, head_dim = k_new.shape
+        old_len = self._seq_lens[layer_idx]
+        new_len = old_len + t_new
+
+        self._ensure_capacity(layer_idx, new_len, B, n_head, head_dim, k_new.dtype)
+
+        self._k_buf[layer_idx][:, :, old_len:new_len, :] = k_new
+        self._v_buf[layer_idx][:, :, old_len:new_len, :] = v_new
+        self._seq_lens[layer_idx] = new_len
+
+        # Expose zero-copy slice views matching exact logical shape
+        self.k[layer_idx] = self._k_buf[layer_idx][:, :, :new_len, :]
+        self.v[layer_idx] = self._v_buf[layer_idx][:, :, :new_len, :]
 
         return self.k[layer_idx], self.v[layer_idx]
 
@@ -74,9 +110,7 @@ class KVCache:
         Returns:
             Number of tokens currently cached.
         """
-        if self.k[layer_idx] is None:
-            return 0
-        return self.k[layer_idx].shape[2]
+        return self._seq_lens[layer_idx]
 
     def truncate(self, length: int) -> None:
         """Roll back the cache to a specified sequence length (used in speculative decoding).
@@ -89,14 +123,18 @@ class KVCache:
             return
 
         for i in range(self.num_layers):
-            if self.k[i] is not None and self.k[i].shape[2] > length:
-                self.k[i] = self.k[i][:, :, :length, :]
-                self.v[i] = self.v[i][:, :, :length, :]
+            if self._seq_lens[i] > length and self._k_buf[i] is not None:
+                self._seq_lens[i] = length
+                self.k[i] = self._k_buf[i][:, :, :length, :]
+                self.v[i] = self._v_buf[i][:, :, :length, :]
 
     def clear(self) -> None:
         """Reset and wipe all cached states."""
         self.k = [None] * self.num_layers
         self.v = [None] * self.num_layers
+        self._k_buf = [None] * self.num_layers
+        self._v_buf = [None] * self.num_layers
+        self._seq_lens = [0] * self.num_layers
 
     def get_memory_bytes(self) -> int:
         """Compute the total memory in bytes currently occupied by cached tensors.
@@ -118,10 +156,13 @@ class KVCache:
         Returns:
             New KVCache instance with duplicate array buffers.
         """
-        new_cache = KVCache(num_layers=self.num_layers)
+        new_cache = KVCache(num_layers=self.num_layers, initial_capacity=self.initial_capacity)
         for i in range(self.num_layers):
-            if self.k[i] is not None:
-                new_cache.k[i] = np.copy(self.k[i])
-            if self.v[i] is not None:
-                new_cache.v[i] = np.copy(self.v[i])
+            seq_len = self._seq_lens[i]
+            if seq_len > 0 and self._k_buf[i] is not None:
+                new_cache._k_buf[i] = np.copy(self._k_buf[i])
+                new_cache._v_buf[i] = np.copy(self._v_buf[i])
+                new_cache._seq_lens[i] = seq_len
+                new_cache.k[i] = new_cache._k_buf[i][:, :, :seq_len, :]
+                new_cache.v[i] = new_cache._v_buf[i][:, :, :seq_len, :]
         return new_cache

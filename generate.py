@@ -17,6 +17,9 @@ def generate(
     max_new_tokens: int = 20,
     temperature: float = 0.0,
     top_k: int | None = None,
+    top_p: float = 1.0,
+    repetition_penalty: float = 1.0,
+    stop_on_eos: bool = False,
     use_cache: bool = True,
 ) -> str:
     """Generate text completion from a prompt using autoregressive generation.
@@ -28,6 +31,9 @@ def generate(
         max_new_tokens: Number of tokens to generate.
         temperature: Sampling temperature (0.0 for greedy argmax).
         top_k: Optional top-k filter.
+        top_p: Nucleus sampling probability threshold (default 1.0 = disabled).
+        repetition_penalty: Repetition penalty factor (default 1.0 = disabled).
+        stop_on_eos: If True, stops early when <|endoftext|> (50256) is generated.
         use_cache: If True, uses incremental KV-caching (O(N) decode complexity);
                    if False, runs full vanilla sequence recomputation at every step (O(N^2)).
 
@@ -36,14 +42,24 @@ def generate(
     """
     token_ids = tokenizer.encode(prompt)
     curr_ids = list(token_ids)
+    eos_id = getattr(tokenizer, "eos_token_id", 50256)
 
     if not use_cache:
         # Vanilla O(N^2) generation without KV-cache
         for _ in range(max_new_tokens):
             input_array = np.array([curr_ids], dtype=np.int64)
-            logits = gpt2_forward(input_array, weights)
+            logits = gpt2_forward(input_array, weights, last_token_only=True)
             next_token_logits = logits[0, -1, :]
-            next_id = sample_next_token(next_token_logits, temperature=temperature, top_k=top_k)
+            next_id = sample_next_token(
+                next_token_logits,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                repetition_penalty=repetition_penalty,
+                generated_ids=curr_ids,
+            )
+            if stop_on_eos and next_id == eos_id:
+                break
             curr_ids.append(next_id)
         return tokenizer.decode(curr_ids)
 
@@ -52,15 +68,33 @@ def generate(
 
     # 1. Prefill step: process initial prompt sequence
     input_array = np.array([curr_ids], dtype=np.int64)  # (1, T_prompt)
-    logits = gpt2_forward(input_array, weights, kv_cache=cache)
-    next_id = sample_next_token(logits[0, -1, :], temperature=temperature, top_k=top_k)
+    logits = gpt2_forward(input_array, weights, kv_cache=cache, last_token_only=True)
+    next_id = sample_next_token(
+        logits[0, -1, :],
+        temperature=temperature,
+        top_k=top_k,
+        top_p=top_p,
+        repetition_penalty=repetition_penalty,
+        generated_ids=curr_ids,
+    )
+    if stop_on_eos and next_id == eos_id:
+        return tokenizer.decode(curr_ids)
     curr_ids.append(next_id)
 
     # 2. Incremental decode steps: process single new token (1, 1)
     for _ in range(max_new_tokens - 1):
         single_token_array = np.array([[next_id]], dtype=np.int64)  # (1, 1)
-        logits = gpt2_forward(single_token_array, weights, kv_cache=cache)  # (1, 1, vocab_size)
-        next_id = sample_next_token(logits[0, -1, :], temperature=temperature, top_k=top_k)
+        logits = gpt2_forward(single_token_array, weights, kv_cache=cache, last_token_only=True)
+        next_id = sample_next_token(
+            logits[0, -1, :],
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            repetition_penalty=repetition_penalty,
+            generated_ids=curr_ids,
+        )
+        if stop_on_eos and next_id == eos_id:
+            break
         curr_ids.append(next_id)
 
     return tokenizer.decode(curr_ids)

@@ -81,6 +81,7 @@ def gpt2_forward(
     weights: GPT2Weights,
     kv_cache: KVCache | None = None,
     pos_offset: int | None = None,
+    last_token_only: bool = False,
 ) -> np.ndarray:
     """Execute the GPT-2 forward pass from token IDs to unnormalized vocabulary logits.
 
@@ -122,9 +123,16 @@ def gpt2_forward(
         f"Total sequence length {total_len} exceeds maximum context length of 1024"
     )
 
-    # 1. Token Embeddings: lookup in wte
+    # 1. Token Embeddings: lookup in wte (supports both ndarray and QuantizedTensor)
     # input_ids: (B, T_new) -> token_emb: (B, T_new, C)
-    token_emb = weights.wte[input_ids]
+    wte = weights.wte
+    if hasattr(wte, "q_data"):
+        q_rows = wte.q_data[input_ids].astype(np.float32)
+        scale_rows = wte.scale[input_ids] if wte.scale.ndim > 1 and wte.scale.shape[0] == weights.vocab_size else wte.scale
+        zp_rows = wte.zero_point[input_ids] if wte.zero_point.ndim > 1 and wte.zero_point.shape[0] == weights.vocab_size else wte.zero_point
+        token_emb = scale_rows * (q_rows - zp_rows)
+    else:
+        token_emb = wte[input_ids]
 
     # 2. Position Embeddings: lookup for positions pos_offset, ..., pos_offset + T_new - 1
     # pos_ids: (T_new,) -> pos_emb: (T_new, C)
@@ -136,7 +144,8 @@ def gpt2_forward(
     x = token_emb + pos_emb
 
     # 4. Pass through all Transformer Blocks sequentially
-    for layer_idx, block in enumerate(weights.blocks):
+    blocks = getattr(weights, "blocks", None) or weights.quantized_blocks
+    for layer_idx, block in enumerate(blocks):
         x = transformer_block(
             x,
             block,
@@ -146,12 +155,19 @@ def gpt2_forward(
         )
 
     # 5. Final Layer Normalization
-    # x: (B, T_new, C)
+    # x: (B, T_new, C) -> if last_token_only, slice (B, 1, C) before LN_f & lm_head
+    if last_token_only and T_new > 1:
+        x = x[:, -1:, :]
     x = layer_norm(x, weights.ln_f_g, weights.ln_f_b)
 
     # 6. Output Language Modeling Head (logits projection)
     # (B, T_new, C) @ (C, vocab_size) -> (B, T_new, vocab_size)
-    if weights.lm_head_w.shape[0] == weights.vocab_size:
+    lm_head_T = getattr(weights, "lm_head_T", None)
+    if lm_head_T is not None:
+        logits = np.matmul(x, lm_head_T)
+    elif hasattr(weights.lm_head_w, "q_data"):
+        logits = linear(x, weights.lm_head_w)
+    elif weights.lm_head_w.shape[0] == weights.vocab_size:
         logits = np.matmul(x, weights.lm_head_w.T)
     else:
         logits = np.matmul(x, weights.lm_head_w)

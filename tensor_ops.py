@@ -5,7 +5,14 @@ No PyTorch or external deep learning framework is used.
 """
 
 from __future__ import annotations
+import math
+from typing import Any
 import numpy as np
+
+_SQRT_2_OVER_PI = np.float32(math.sqrt(2.0 / math.pi))
+_HALF = np.float32(0.5)
+_ONE = np.float32(1.0)
+_GELU_COEFF = np.float32(0.044715)
 
 
 def layer_norm(
@@ -56,9 +63,8 @@ def gelu(x: np.ndarray) -> np.ndarray:
         Activated tensor of the same shape (...).
     """
     # Constant sqrt(2 / pi) approx 0.7978845608028654
-    sqrt_2_over_pi = np.sqrt(2.0 / np.pi)
-    inner = sqrt_2_over_pi * (x + 0.044715 * np.power(x, 3))
-    return 0.5 * x * (1.0 + np.tanh(inner))
+    inner = _SQRT_2_OVER_PI * (x + _GELU_COEFF * (x * x * x))
+    return _HALF * x * (_ONE + np.tanh(inner))
 
 
 def softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
@@ -83,35 +89,62 @@ def softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
 
 def linear(
     x: np.ndarray,
-    weight: np.ndarray,
+    weight: Any,
     bias: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Affine linear transformation.
+    """Affine linear transformation supporting FP32 arrays and INT8 QuantizedTensor.
 
     Handles both standard linear shapes (C_out, C_in) and GPT-2 Conv1D shapes (C_in, C_out).
+    For QuantizedTensor (W ≈ scale * (Q - zero_point)), computes:
+        x @ W ≈ scale * (x @ Q - sum(x) * zero_point)
+    without materializing a full FP32 model copy in memory.
 
     Args:
         x: Input activations of shape (..., C_in).
-        weight: Weight matrix of shape (C_in, C_out) or (C_out, C_in).
+        weight: Weight matrix (ndarray or QuantizedTensor) of shape (C_in, C_out) or (C_out, C_in).
         bias: Optional bias vector of shape (C_out,).
 
     Returns:
         Output tensor of shape (..., C_out).
     """
-    c_in = x.shape[-1]
+    orig_shape = x.shape
+    c_in = orig_shape[-1]
+    x_2d = x.reshape(-1, c_in) if x.ndim > 2 else x
 
-    # GPT-2's Conv1D weights are stored transposed as (C_in, C_out)
-    if weight.shape[0] == c_in:
-        out = np.matmul(x, weight)
-    elif weight.shape[1] == c_in:
-        out = np.matmul(x, weight.T)
+    if hasattr(weight, "q_data"):
+        q_data = weight.q_data
+        if q_data.shape[0] == c_in:
+            q_f32 = q_data.astype(np.float32)
+            # Factored affine matmul (axis=0, scale/zp shape (1, C_out)):
+            # x @ (scale * (Q - zp)) = (x @ Q - sum(x) * zp) * scale
+            x_sum = np.sum(x_2d, axis=-1, keepdims=True)
+            out_2d = (np.matmul(x_2d, q_f32) - x_sum * weight.zero_point) * weight.scale
+        elif q_data.shape[1] == c_in:
+            # Transposed linear (e.g. tied lm_head_w (vocab_size, C_in) quantized on axis=0):
+            # x @ (scale * (Q - zp)).T = (x * scale) @ Q.T - sum(x * scale * zp)
+            x_scaled = x_2d * weight.scale
+            bias_corr = np.sum(x_scaled * weight.zero_point, axis=-1, keepdims=True)
+            out_2d = np.matmul(x_scaled, q_data.T.astype(np.float32)) - bias_corr
+        else:
+            raise ValueError(
+                f"Shape mismatch in quantized linear layer: x shape {orig_shape} has C_in={c_in}, "
+                f"but weight has shape {q_data.shape}"
+            )
     else:
-        raise ValueError(
-            f"Shape mismatch in linear layer: x shape {x.shape} has C_in={c_in}, "
-            f"but weight has shape {weight.shape}"
-        )
+        # GPT-2's Conv1D weights are stored transposed as (C_in, C_out)
+        if weight.shape[0] == c_in:
+            out_2d = np.matmul(x_2d, weight)
+        elif weight.shape[1] == c_in:
+            out_2d = np.matmul(x_2d, weight.T)
+        else:
+            raise ValueError(
+                f"Shape mismatch in linear layer: x shape {orig_shape} has C_in={c_in}, "
+                f"but weight has shape {weight.shape}"
+            )
 
     if bias is not None:
-        out = out + bias
+        out_2d = out_2d + bias
 
-    return out
+    if x.ndim > 2:
+        return out_2d.reshape(*orig_shape[:-1], out_2d.shape[-1])
+    return out_2d
