@@ -124,16 +124,16 @@ During naive autoregressive decoding, generating token $t+1$ requires passing th
 3. **Causal Mask Optimization**: In single-token decoding, every cached key corresponds to a past position $j \le p$. Consequently, all attention weights are causal by definition, completely bypassing mask computation.
 4. **Rollback & Truncate**: Built-in `cache.truncate(new_length)` enabling instant cache rollback for speculative decoding.
 
-#### Measured Benchmark Results (Intel i5 CPU)
-Benchmarked using `tinyinfer/bench_kv_cache.py`:
+#### Measured Benchmark Results (13th Gen Intel Core i5-1334U, CPU)
+Benchmarked using `bench_kv_cache.py`:
 
 | Generated Tokens ($N$) | Latency (With Cache) | Speed (With Cache) | Latency (Without Cache) | Speed (Without Cache) | **Speedup** | Peak Cache RAM |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **16 tokens** | 23.25 s | 0.69 tok/s | 34.15 s | 0.47 tok/s | **1.47x** | 2.96 MB |
-| **32 tokens** | 50.18 s | 0.64 tok/s | 73.54 s | 0.44 tok/s | **1.47x** | 5.12 MB |
-| **64 tokens** | 88.22 s | 0.73 tok/s | 182.47 s | 0.35 tok/s | **2.07x** | 9.43 MB |
+| **16 tokens** | 1.22 s | 13.07 tok/s | 3.25 s | 4.92 tok/s | **2.66x** | 1.55 MB |
+| **32 tokens** | 2.29 s | 13.99 tok/s | 4.64 s | 6.90 tok/s | **2.03x** | 2.67 MB |
+| **64 tokens** | 5.82 s | 11.00 tok/s | 13.61 s | 4.70 tok/s | **2.34x** | 4.92 MB |
 
-*The speedup scales super-linearly with sequence length as $O(N)$ cached generation outpaces $O(N^2)$ full recomputation.*
+*With KV-caching, generation stays at **11–14 tok/s** on CPU while cache RAM grows linearly to only 4.92 MB at 64 tokens.*
 
 ---
 
@@ -147,15 +147,15 @@ $$W_{\text{int8}} = \text{clip}\left(\text{round}\left(\frac{W_{\text{fp32}}}{\t
 $$\hat{W}_{\text{fp32}} = \text{Scale}_c \odot (W_{\text{int8}} - \text{ZeroPoint}_c)$$
 
 #### Measured Quantization Results
-Benchmarked using `tinyinfer/bench_quantize.py` on standard evaluation text:
+Benchmarked using `bench_quantize.py --eval-tokens 16` on standard evaluation text:
 
 | Representation | Weights Memory (MB) | Compression Ratio | Perplexity (PPL) | Perplexity Delta | Generation Fidelity |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **FP32 Baseline** | 621.94 MB | 1.00x | 23.1729 | Baseline (0.00%) | 100% Reference |
-| **INT8 (Per-Channel)** | 158.73 MB | **3.92x** | 23.2574 | **+0.36%** | Token-for-token identical text |
+| **FP32 Baseline** | 621.94 MB | 1.00x | 23.1728 | Baseline (0.00%) | 100% Reference |
+| **INT8 (Per-Channel)** | 158.73 MB | **3.92x** | 23.2575 | **+0.37%** | Token-for-token identical text |
 
 - **Weight Footprint**: Reduced from **621.94 MB down to 158.73 MB** (**3.92x compression**).
-- **Quality Retention**: Perplexity degradation is only **+0.36%**, preserving the linguistic accuracy and semantic coherence of the original FP32 model.
+- **Quality Retention**: Perplexity degradation is only **+0.37%**, preserving the linguistic accuracy and semantic coherence of the original FP32 model.
 
 ---
 
@@ -166,10 +166,10 @@ Benchmarked using `tinyinfer/bench_quantize.py` on standard evaluation text:
 3. **KV-Cache Rollback**: On the first mismatch, rolls back both target and draft caches cleanly via `KVCache.truncate(keep_len)` while emitting the corrected token—preserving **100% token-for-token parity** with standard greedy decoding.
 
 #### Empirical Verification & CPU Speedup Notes
-Benchmarked with `bench_speculative.py` ($\gamma = 4$, greedy sampling):
-- **Token Parity**: **100% exact greedy token match** across all evaluation runs.
-- **Target Call Reduction**: **75% reduction in target evaluations** (4 forward passes vs. 12 naive autoregressive forward passes).
-- **CPU Wall-Clock Latency**: In pure single-threaded NumPy on CPU, both draft and target execute serially on the host processor without tensor parallelism, resulting in 0.46 tok/s vs 0.68 tok/s for FP32 KV-cache. The mathematical proof (acceptance rate & forward-call reduction) verified here scales to positive wall-clock speedups when draft and target run on parallel hardware or smaller architectures.
+Benchmarked with `--bench --max-tokens 10` ($\gamma = 4$, greedy sampling):
+- **Token Parity**: **100% exact greedy token match** across all evaluation runs (`100.0%` acceptance, `8/8` draft tokens).
+- **Target Call Reduction**: **70% reduction in target evaluations** (`3` forward passes vs. `10` naive autoregressive steps).
+- **CPU Wall-Clock Latency**: Executing the 12-layer INT8 draft and 12-layer FP32 target serially on CPU yields `1.85 tok/s` vs `12.76 tok/s` for FP32 KV-cache. Wall-clock speedup requires a **~7–10× cheaper draft model** (10–15% target cost) or parallel execution, rather than a same-depth draft.
 
 ---
 
@@ -197,36 +197,23 @@ python -m tinyinfer --temperature 0.7 --top-p 0.9 --rep-penalty 1.15
 ```
 *Prompt tokens stream directly to your terminal. Type `/stats` to view settings, `/temp 0.7`, `/top_p 0.9`, or `/rep 1.15` to tune sampling live.*
 
-### 2. One-Shot Prompt Generation
+### 3. One-Shot Prompt Generation
 Generate text with custom flags:
 ```bash
 # Standard FP32 with KV-cache
 python -m tinyinfer --prompt "Deep learning is" --max-tokens 32
 
-# Compressed INT8 per-channel quantization
+# Compressed INT8 per-channel quantization (159 MB)
 python -m tinyinfer --prompt "Deep learning is" --int8 --max-tokens 32
 
 # Speculative decoding (INT8 draft -> FP32 target)
 python -m tinyinfer --prompt "Deep learning is" --speculative --gamma 4 --max-tokens 32
 ```
 
-### 3. Multi-Mode Benchmark
-Compare all 4 execution modes side-by-side with a single command:
+### 4. Multi-Mode Benchmark
+Compare all 4 execution modes side-by-side with a single command (see full results table at the top):
 ```bash
-python -m tinyinfer --bench --max-tokens 12 --prompt "Artificial intelligence is"
-```
-```text
-========================================================================================
-Execution Mode           | Tokens | Time (s) | tok/s   | ms/token | RAM (MB) | Parity
-----------------------------------------------------------------------------------------
-Vanilla (No-Cache)       | 12     | 24.67    | 0.49    | 2056.2   | 622      | MATCH 
-KV-Cache (FP32)          | 12     | 17.78    | 0.68    | 1481.3   | 625      | MATCH 
-INT8 Quantized           | 12     | 20.15    | 0.60    | 1679.0   | 159      | MATCH 
-Speculative (g=4)        | 12     | 25.86    | 0.46    | 2155.2   | 625      | MATCH 
-----------------------------------------------------------------------------------------
-* Speculative Acceptance Rate: 100.0% (9/9 tokens)
-* Target Model Evaluations  : 4 (vs 12 naive autoregressive steps)
-========================================================================================
+python -m tinyinfer --bench --max-tokens 10 --prompt "Artificial intelligence is"
 ```
 
 ---
