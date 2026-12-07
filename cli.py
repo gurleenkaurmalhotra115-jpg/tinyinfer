@@ -176,6 +176,11 @@ def run_benchmark(
     print(f"  Prompt: {prompt!r}")
     print("=" * 80)
 
+    # Warm up BLAS threadpool and memory-mapped weights before timing
+    print("[0/4] Warming up inference engine ...............", end="", flush=True)
+    _ = generate_with_metrics(prompt, weights, tokenizer, max_new_tokens=2, use_cache=True)
+    print(" Done")
+
     # 1. Baseline No-cache
     print("[1/4] Running Vanilla Baseline (No-Cache O(N^2)) ...", end="", flush=True)
     m_base = generate_with_metrics(prompt, weights, tokenizer, max_new_tokens=tokens, use_cache=False)

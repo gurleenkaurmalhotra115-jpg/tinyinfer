@@ -128,20 +128,20 @@ def generate_with_metrics(
     if not use_cache:
         for _ in range(max_new_tokens):
             input_array = np.array([curr_ids], dtype=np.int64)
-            logits = gpt2_forward(input_array, weights)
+            logits = gpt2_forward(input_array, weights, last_token_only=True)
             next_id = sample_next_token(logits[0, -1, :], temperature=0.0)
             curr_ids.append(next_id)
     else:
         cache = KVCache(num_layers=weights.n_layer)
         input_array = np.array([curr_ids], dtype=np.int64)
-        logits = gpt2_forward(input_array, weights, kv_cache=cache)
+        logits = gpt2_forward(input_array, weights, kv_cache=cache, last_token_only=True)
         next_id = sample_next_token(logits[0, -1, :], temperature=0.0)
         curr_ids.append(next_id)
         peak_cache_bytes = max(peak_cache_bytes, cache.get_memory_bytes())
 
         for _ in range(max_new_tokens - 1):
             single_token = np.array([[next_id]], dtype=np.int64)
-            logits = gpt2_forward(single_token, weights, kv_cache=cache)
+            logits = gpt2_forward(single_token, weights, kv_cache=cache, last_token_only=True)
             next_id = sample_next_token(logits[0, -1, :], temperature=0.0)
             curr_ids.append(next_id)
             peak_cache_bytes = max(peak_cache_bytes, cache.get_memory_bytes())
