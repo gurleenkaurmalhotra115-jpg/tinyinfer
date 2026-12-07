@@ -54,7 +54,7 @@ Initial profiling with `cProfile` on GPT-2 Small (124M) revealed that the runtim
 | **Speculative (`g=4`)** | 0.27 tok/s | **1.85 tok/s** | 37.59s → **5.40s** | **6.9×** | MATCH |
 
 - **KV-Cache Speedup:** **15.8× faster** than Vanilla No-Cache on a 10-token run (`12.76 tok/s` vs `0.81 tok/s`).
-- **Why INT8 & Speculative are slower than FP32 KV-Cache:** NumPy/OpenBLAS has no native `int8` matmul kernel, so INT8 casts `uint8 → float32` per layer—making INT8 a **memory optimization** (**159 MB vs 622 MB**, 3.92× smaller) rather than a CPU speed win. Speculative decoding currently uses a 12-layer INT8 draft serially on the same CPU, proving the **70% target-call reduction** (`3` vs `10`) and **100% parity**, while wall-clock speedup requires a smaller draft model (e.g., 6-layer `distilgpt2`).
+- **Why INT8 & Speculative are slower than FP32 KV-Cache:** NumPy/OpenBLAS has no native `int8` matmul kernel, so INT8 casts `uint8 → float32` per layer—making INT8 a **memory optimization** (**159 MB vs 622 MB**, 3.92× smaller) rather than a CPU speed win. Speculative decoding currently uses a 12-layer INT8 draft serially on the same CPU, proving the **70% target-call reduction** (`3` vs `10`) and **100% parity**; in general, speculative decoding achieves wall-clock speedup only when the draft model is **~7–10× cheaper** than the target (e.g., a 10–15% cost draft), not a 2× smaller draft whose per-round draft + verify cost still exceeds direct KV-cache decoding.
 - **Numerical Tolerance Note:** Switching from accidental `float64` to true `float32` introduces minor OpenBLAS `sgemv` vs `sgemm` rounding (`~1–3e-4`), so step-by-step logit parity in `test_stage2_kv.py` uses `5e-4` tolerance while preserving **100% next-token (`argmax`) identity**.
 
 ---
