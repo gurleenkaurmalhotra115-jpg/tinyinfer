@@ -10,6 +10,8 @@
 
 > 🎤 **[Read the Viva & Technical Interview Defense Guide (VIVA_GUIDE.md)](VIVA_GUIDE.md)**
 
+![tinyinfer Web UI Demo](demo_web.gif)
+
 ```text
 $ python -m tinyinfer --bench --max-tokens 10 --prompt "Artificial intelligence is"
 ========================================================================================
